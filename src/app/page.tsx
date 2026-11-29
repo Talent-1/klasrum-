@@ -6,6 +6,7 @@ import TeacherAssignments from "@/components/TeacherAssignments";
 import TeacherWorkspace from "@/components/TeacherWorkspace";
 import TeacherResults from "@/components/TeacherResults";
 import ReportCards from "@/components/ReportCards";
+import Departments from "@/components/Departments";
 import {
   BookOpen, Users, GraduationCap, ClipboardCheck, ChartNoAxesCombined,
   Settings, Search, Bell, ChevronDown, Plus, ShieldCheck, Menu, X,
@@ -63,6 +64,7 @@ const nav = [
   ["Overview", ChartNoAxesCombined],
   ["Classes & Students", Users],
   ["Subjects", BookOpen],
+  ["Departments", School],
   ["Staff Management", UserPlus],
   ["Grading Configuration", ChartNoAxesCombined],
   ["Teacher Assignments", GraduationCap],
@@ -1028,6 +1030,7 @@ export default function Home() {
           </div>)}</div>}
           <div className="rounded-xl bg-amber-50 border border-amber-100 p-4 text-sm text-amber-900"><strong>Important:</strong> Once a grading scale has been used to record scores, the database protects it from modification so previously calculated results cannot silently change. Create a new scale when your school needs a different grading structure.</div>
         </section>}
+        {active === "Departments" && identity.role === "Admin" && <Departments schoolId={identity.schoolId} isAdmin={true} />}
         {active === "Teacher Assignments" && identity.role === "Admin" && <TeacherAssignments schoolId={identity.schoolId} isAdmin={true} />}
 
         {active === "My Teaching" && identity.role === "Teacher" && (
@@ -1075,7 +1078,7 @@ export default function Home() {
           <div className="rounded-xl bg-blue-50 border border-blue-100 p-4 text-sm text-blue-900"><strong>How this works:</strong> Only one session is marked current. Only a term belonging to the current session can be activated. Previous sessions and their term records remain available for historical records.</div>
         </section>}
 
-        {active !== "Overview" && active !== "Classes & Students" && active !== "My Teaching" && active !== "Subjects" && active !== "Staff Management" && active !== "Grading Configuration" && active !== "Teacher Assignments" && active !== "School Settings" && active !== "Results & Publishing" && active !== "Broadsheet" && <div className="card p-6 max-w-3xl">
+        {active !== "Overview" && active !== "Classes & Students" && active !== "My Teaching" && active !== "Subjects" && active !== "Staff Management" && active !== "Grading Configuration" && active !== "Teacher Assignments" && active !== "Departments" && active !== "School Settings" && active !== "Results & Publishing" && active !== "Broadsheet" && <div className="card p-6 max-w-3xl">
           <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-700 grid place-items-center"><AlertCircle size={20} /></div>
           <h3 className="font-bold text-lg mt-4">{active}</h3>
           <p className="text-sm text-slate-500 mt-2">This module is not connected to live database records yet. The Classes & Students module is now connected to Supabase.</p>
