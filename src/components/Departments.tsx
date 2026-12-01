@@ -23,6 +23,19 @@ type SchoolClass = {
   level_order: number | null;
 };
 type Draft = { name: string; description: string };
+type StudentRecord = {
+  id: string;
+  class_id: string;
+  admission_number: string | null;
+  full_name: string;
+  is_active: boolean;
+};
+type AcademicSession = { id: string; name: string; is_current: boolean };
+type StudentDepartmentAssignment = {
+  id: string;
+  student_id: string;
+  department_id: string;
+};
 
 const blankDraft: Draft = { name: "", description: "" };
 
@@ -33,6 +46,15 @@ export default function Departments({ schoolId, isAdmin }: Props) {
   const supabase = useMemo(() => createClient(), []);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [classes, setClasses] = useState<SchoolClass[]>([]);
+  const [students, setStudents] = useState<StudentRecord[]>([]);
+  const [currentSession, setCurrentSession] = useState<AcademicSession | null>(null);
+  const [currentSessionCount, setCurrentSessionCount] = useState(0);
+  const [assignments, setAssignments] = useState<StudentDepartmentAssignment[]>([]);
+  const [targetDepartmentId, setTargetDepartmentId] = useState("");
+  const [selectedClassId, setSelectedClassId] = useState("");
+  const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [unassignedOnly, setUnassignedOnly] = useState(false);
+  const [assignmentSaving, setAssignmentSaving] = useState(false);
   const [startLevel, setStartLevel] = useState("");
   const [savedStartLevel, setSavedStartLevel] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -49,7 +71,7 @@ export default function Departments({ schoolId, isAdmin }: Props) {
     setLoading(true);
     setError("");
     try {
-      const [departmentResult, classResult, schoolResult] = await Promise.all([
+      const [departmentResult, classResult, schoolResult, sessionResult, studentResult] = await Promise.all([
         supabase.from("departments")
           .select("id,school_id,name,description,is_active")
           .eq("school_id", schoolId)
@@ -64,13 +86,41 @@ export default function Departments({ schoolId, isAdmin }: Props) {
           .select("departmentalisation_start_level")
           .eq("id", schoolId)
           .single(),
+        supabase.from("academic_sessions")
+          .select("id,name,is_current")
+          .eq("school_id", schoolId)
+          .eq("is_current", true),
+        supabase.from("students")
+          .select("id,class_id,admission_number,full_name,is_active")
+          .eq("school_id", schoolId)
+          .eq("is_active", true)
+          .order("full_name", { ascending: true }),
       ]);
       if (departmentResult.error) throw departmentResult.error;
       if (classResult.error) throw classResult.error;
       if (schoolResult.error) throw schoolResult.error;
+      if (sessionResult.error) throw sessionResult.error;
+      if (studentResult.error) throw studentResult.error;
+
+      const sessions = (sessionResult.data || []) as AcademicSession[];
+      const activeSession = sessions.length === 1 ? sessions[0] : null;
+      let assignmentRows: StudentDepartmentAssignment[] = [];
+      if (activeSession) {
+        const assignmentResult = await supabase.from("student_session_departments")
+          .select("id,student_id,department_id")
+          .eq("school_id", schoolId)
+          .eq("session_id", activeSession.id);
+        if (assignmentResult.error) throw assignmentResult.error;
+        assignmentRows = (assignmentResult.data || []) as StudentDepartmentAssignment[];
+      }
 
       setDepartments((departmentResult.data || []) as Department[]);
       setClasses((classResult.data || []) as SchoolClass[]);
+      setStudents((studentResult.data || []) as StudentRecord[]);
+      setCurrentSession(activeSession);
+      setCurrentSessionCount(sessions.length);
+      setAssignments(assignmentRows);
+      setSelectedStudentIds([]);
       const configured = schoolResult.data?.departmentalisation_start_level;
       setSavedStartLevel(configured == null ? null : Number(configured));
       setStartLevel(configured == null ? "" : String(configured));
@@ -202,6 +252,52 @@ export default function Departments({ schoolId, isAdmin }: Props) {
     }
   };
 
+  const departmentalClasses = useMemo(() => classes.filter(item =>
+    savedStartLevel != null && item.level_order != null && item.level_order >= savedStartLevel
+  ), [classes, savedStartLevel]);
+  const classStudents = useMemo(() => students.filter(student => student.class_id === selectedClassId), [students, selectedClassId]);
+  const visibleStudents = useMemo(() => unassignedOnly
+    ? classStudents.filter(student => !assignments.some(a => a.student_id === student.id))
+    : classStudents, [classStudents, assignments, unassignedOnly]);
+  const assignmentByStudent = useMemo(() => new Map(assignments.map(a => [a.student_id, a])), [assignments]);
+  const activeAssignmentDepartments = departments.filter(d => d.is_active);
+
+  const saveStudentAssignments = async () => {
+    if (!isAdmin || !currentSession || !targetDepartmentId || !selectedClassId || selectedStudentIds.length === 0) return;
+    const reassignments = selectedStudentIds.filter(id => {
+      const existing = assignmentByStudent.get(id);
+      return existing && existing.department_id !== targetDepartmentId;
+    }).length;
+    const prompt = `Assign ${selectedStudentIds.length} student(s) to ${departments.find(d => d.id === targetDepartmentId)?.name || "this department"} for ${currentSession.name}?${reassignments ? `\n\n${reassignments} student(s) will be moved from another department for this session.` : ""}\n\nPrevious-session assignments will not be changed.`;
+    if (!window.confirm(prompt)) return;
+    setAssignmentSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const rows = selectedStudentIds.map(student_id => ({
+        school_id: schoolId,
+        session_id: currentSession.id,
+        student_id,
+        department_id: targetDepartmentId,
+      }));
+      const { error: upsertError } = await supabase.from("student_session_departments")
+        .upsert(rows, { onConflict: "school_id,session_id,student_id" });
+      if (upsertError) throw upsertError;
+      await load();
+      setNotice(`${rows.length} student department assignment(s) saved for ${currentSession.name}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to save student department assignments.");
+    } finally {
+      setAssignmentSaving(false);
+    }
+  };
+
+  const toggleStudentSelection = (studentId: string) => {
+    setSelectedStudentIds(current => current.includes(studentId)
+      ? current.filter(id => id !== studentId)
+      : [...current, studentId]);
+  };
+
   const filtered = departments.filter(item =>
     `${item.name} ${item.description || ""}`.toLowerCase().includes(search.trim().toLowerCase())
   );
@@ -329,6 +425,84 @@ export default function Departments({ schoolId, isAdmin }: Props) {
           Saving this preference does not activate individual subject registration for any class.
           Class registration remains disabled until it is deliberately configured in a later step.
         </p>
+      </div>
+
+      <div className="card p-5 md:p-6 space-y-4">
+        <div>
+          <h3 className="text-lg font-bold">Student department assignment</h3>
+          <p className="text-sm text-slate-500 mt-1">Assign active students to a department for the current academic session. Each student can belong to one department per session.</p>
+        </div>
+        {!currentSession ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+            {currentSessionCount === 0 ? "No current academic session is set. Mark the active session as current in Academic Settings before assigning students." : "More than one academic session is marked current. Correct this in Academic Settings before assigning students."}
+          </div>
+        ) : (
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-sm">
+            <span className="text-slate-500">Current session detected:</span> <strong>{currentSession.name}</strong>
+            <span className="ml-2 text-emerald-700">• Session-specific assignments</span>
+          </div>
+        )}
+        {savedStartLevel == null ? (
+          <p className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">Set and save the senior-secondary starting level above before assigning students.</p>
+        ) : departmentalClasses.length === 0 ? (
+          <p className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">No classes were found at or above the configured departmentalisation level.</p>
+        ) : (
+          <>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label className="label">Department *</label>
+                <select className="field" value={targetDepartmentId} onChange={e => { setTargetDepartmentId(e.target.value); setSelectedStudentIds([]); }} disabled={!isAdmin || !currentSession}>
+                  <option value="">Select department</option>
+                  {activeAssignmentDepartments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="label">Senior class *</label>
+                <select className="field" value={selectedClassId} onChange={e => { setSelectedClassId(e.target.value); setSelectedStudentIds([]); }} disabled={!isAdmin || !currentSession}>
+                  <option value="">Select class</option>
+                  {departmentalClasses.map(c => <option key={c.id} value={c.id}>{classLabel(c)}</option>)}
+                </select>
+              </div>
+            </div>
+            {departments.filter(d => d.is_active).length === 0 && <p className="text-sm text-amber-700">Create and activate at least one department before assigning students.</p>}
+            {selectedClassId && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-slate-600">{classStudents.length} active student(s) in {classLabel(classes.find(c => c.id === selectedClassId)!)}</p>
+                  <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={unassignedOnly} onChange={e => setUnassignedOnly(e.target.checked)} /> Show unassigned only</label>
+                </div>
+                {visibleStudents.length === 0 ? (
+                  <div className="rounded-xl border border-dashed p-6 text-center text-sm text-slate-500">{classStudents.length === 0 ? "No active students were found in this class." : "Every student in this class already has a department assignment."}</div>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                      <table className="table w-full min-w-[620px]">
+                        <thead><tr><th><input aria-label="Select all visible students" type="checkbox" checked={visibleStudents.length > 0 && visibleStudents.every(s => selectedStudentIds.includes(s.id))} onChange={e => setSelectedStudentIds(e.target.checked ? visibleStudents.map(s => s.id) : [])} /></th><th>Student</th><th>Admission number</th><th>Current department</th></tr></thead>
+                        <tbody>{visibleStudents.map(student => {
+                          const assignment = assignmentByStudent.get(student.id);
+                          const assignedDepartment = departments.find(d => d.id === assignment?.department_id);
+                          return <tr key={student.id}>
+                            <td><input aria-label={`Select ${student.full_name}`} type="checkbox" checked={selectedStudentIds.includes(student.id)} onChange={() => toggleStudentSelection(student.id)} disabled={!isAdmin || !targetDepartmentId} /></td>
+                            <td className="font-semibold">{student.full_name}</td>
+                            <td className="text-slate-500">{student.admission_number || "—"}</td>
+                            <td>{assignedDepartment ? <span className="pill bg-emerald-50 text-emerald-700">{assignedDepartment.name}</span> : <span className="pill bg-amber-50 text-amber-700">Unassigned</span>}</td>
+                          </tr>;
+                        })}</tbody>
+                      </table>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <p className="text-xs text-slate-500">{selectedStudentIds.length} selected • They will be assigned to {departments.find(d => d.id === targetDepartmentId)?.name || "the selected department"}.</p>
+                      <button className="btn btn-primary" onClick={() => void saveStudentAssignments()} disabled={!isAdmin || !currentSession || !targetDepartmentId || !selectedStudentIds.length || assignmentSaving}>
+                        {assignmentSaving ? "Saving assignments..." : `Save ${selectedStudentIds.length || "selected"} assignment(s)`}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </>
+        )}
+        <p className="text-xs text-slate-500">Changing a student's department updates only the selected current session. Assignments from previous academic sessions remain unchanged. Students are never assigned automatically.</p>
       </div>
 
       <div className="card p-5 md:p-6">
