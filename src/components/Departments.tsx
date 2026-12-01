@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
   AlertCircle, CheckCircle2, Pencil, Plus, RefreshCw, Search,
-  UserCheck, UserX, X
+  UserCheck, UserX, X, BookOpen, Save, ClipboardCheck
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 
@@ -31,6 +31,11 @@ type StudentRecord = {
   is_active: boolean;
 };
 type AcademicSession = { id: string; name: string; is_current: boolean };
+type AcademicTerm = { id: string; session_id: string; term_name: string; status: string };
+type SubjectRecord = { id: string; name: string; short_code: string | null; is_active: boolean };
+type SubjectOffering = { id: string; class_id: string; subject_id: string; is_required_by_default: boolean; is_active: boolean };
+type SubjectRegistration = { id: string; student_id: string; subject_id: string; is_active: boolean };
+type ClassRegistrationSetting = { id: string; class_id: string; registration_ready: boolean };
 type StudentDepartmentAssignment = {
   id: string;
   student_id: string;
@@ -50,6 +55,19 @@ export default function Departments({ schoolId, isAdmin }: Props) {
   const [currentSession, setCurrentSession] = useState<AcademicSession | null>(null);
   const [currentSessionCount, setCurrentSessionCount] = useState(0);
   const [assignments, setAssignments] = useState<StudentDepartmentAssignment[]>([]);
+  const [activeTerm, setActiveTerm] = useState<AcademicTerm | null>(null);
+  const [activeTermCount, setActiveTermCount] = useState(0);
+  const [subjects, setSubjects] = useState<SubjectRecord[]>([]);
+  const [offerings, setOfferings] = useState<SubjectOffering[]>([]);
+  const [registrations, setRegistrations] = useState<SubjectRegistration[]>([]);
+  const [classSettings, setClassSettings] = useState<ClassRegistrationSetting[]>([]);
+  const [registrationClassId, setRegistrationClassId] = useState("");
+  const [registrationDepartmentId, setRegistrationDepartmentId] = useState("");
+  const [offeringSubjectIds, setOfferingSubjectIds] = useState<string[]>([]);
+  const [registrationDraft, setRegistrationDraft] = useState<Record<string, string[]>>({});
+  const [registrationPreview, setRegistrationPreview] = useState(false);
+  const [offeringSaving, setOfferingSaving] = useState(false);
+  const [registrationSaving, setRegistrationSaving] = useState(false);
   const [targetDepartmentId, setTargetDepartmentId] = useState("");
   const [selectedClassId, setSelectedClassId] = useState("");
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
@@ -105,13 +123,31 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       const sessions = (sessionResult.data || []) as AcademicSession[];
       const activeSession = sessions.length === 1 ? sessions[0] : null;
       let assignmentRows: StudentDepartmentAssignment[] = [];
+      let termRows: AcademicTerm[] = [];
+      let offeringRows: SubjectOffering[] = [];
+      let registrationRows: SubjectRegistration[] = [];
+      let settingRows: ClassRegistrationSetting[] = [];
+      const [subjectResult, offeringResult] = await Promise.all([
+        supabase.from("subjects").select("id,name,short_code,is_active").eq("school_id", schoolId).order("name", { ascending: true }),
+        supabase.from("class_subject_offerings").select("id,class_id,subject_id,is_required_by_default,is_active").eq("school_id", schoolId),
+      ]);
+      if (subjectResult.error) throw subjectResult.error;
+      if (offeringResult.error) throw offeringResult.error;
       if (activeSession) {
-        const assignmentResult = await supabase.from("student_session_departments")
-          .select("id,student_id,department_id")
-          .eq("school_id", schoolId)
-          .eq("session_id", activeSession.id);
+        const [assignmentResult, termResult, registrationResult, settingResult] = await Promise.all([
+          supabase.from("student_session_departments").select("id,student_id,department_id").eq("school_id", schoolId).eq("session_id", activeSession.id),
+          supabase.from("academic_terms").select("id,session_id,term_name,status").eq("school_id", schoolId).eq("session_id", activeSession.id).eq("status", "open"),
+          supabase.from("student_subject_registrations").select("id,student_id,subject_id,is_active").eq("school_id", schoolId).eq("session_id", activeSession.id),
+          supabase.from("class_session_registration_settings").select("id,class_id,registration_ready").eq("school_id", schoolId).eq("session_id", activeSession.id),
+        ]);
         if (assignmentResult.error) throw assignmentResult.error;
+        if (termResult.error) throw termResult.error;
+        if (registrationResult.error) throw registrationResult.error;
+        if (settingResult.error) throw settingResult.error;
         assignmentRows = (assignmentResult.data || []) as StudentDepartmentAssignment[];
+        termRows = (termResult.data || []) as AcademicTerm[];
+        registrationRows = (registrationResult.data || []) as SubjectRegistration[];
+        settingRows = (settingResult.data || []) as ClassRegistrationSetting[];
       }
 
       setDepartments((departmentResult.data || []) as Department[]);
@@ -120,7 +156,14 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       setCurrentSession(activeSession);
       setCurrentSessionCount(sessions.length);
       setAssignments(assignmentRows);
+      setActiveTerm(termRows.length === 1 ? termRows[0] : null);
+      setActiveTermCount(termRows.length);
+      setSubjects((subjectResult.data || []) as SubjectRecord[]);
+      setOfferings((offeringResult.data || []) as SubjectOffering[]);
+      setRegistrations(registrationRows);
+      setClassSettings(settingRows);
       setSelectedStudentIds([]);
+      setRegistrationPreview(false);
       const configured = schoolResult.data?.departmentalisation_start_level;
       setSavedStartLevel(configured == null ? null : Number(configured));
       setStartLevel(configured == null ? "" : String(configured));
@@ -298,6 +341,104 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       : [...current, studentId]);
   };
 
+  const registrationClass = departmentalClasses.find(item => item.id === registrationClassId) || null;
+  const registrationStudents = useMemo(() => students.filter(student =>
+    student.class_id === registrationClassId && assignments.some(a => a.student_id === student.id && a.department_id === registrationDepartmentId)
+  ), [students, assignments, registrationClassId, registrationDepartmentId]);
+  const activeClassOfferings = useMemo(() => offerings.filter(o => o.class_id === registrationClassId && o.is_active && subjects.some(s => s.id === o.subject_id && s.is_active)), [offerings, registrationClassId, subjects]);
+  const offeredSubjects = useMemo(() => activeClassOfferings.map(o => subjects.find(s => s.id === o.subject_id)).filter((s): s is SubjectRecord => Boolean(s)), [activeClassOfferings, subjects]);
+  const settingForRegistrationClass = classSettings.find(x => x.class_id === registrationClassId);
+  const selectedRegistrationCount = registrationStudents.reduce((sum, student) => sum + (registrationDraft[student.id] || []).length, 0);
+  const draftStudentCount = registrationStudents.filter(student => (registrationDraft[student.id] || []).length > 0).length;
+
+  useEffect(() => {
+    if (!registrationClassId) { setOfferingSubjectIds([]); return; }
+    setOfferingSubjectIds(offerings.filter(o => o.class_id === registrationClassId && o.is_active).map(o => o.subject_id));
+  }, [registrationClassId, offerings]);
+
+  useEffect(() => {
+    if (!registrationClassId || !registrationDepartmentId) { setRegistrationDraft({}); setRegistrationPreview(false); return; }
+    const next: Record<string, string[]> = {};
+    for (const student of students) {
+      if (student.class_id !== registrationClassId || !assignments.some(a => a.student_id === student.id && a.department_id === registrationDepartmentId)) continue;
+      next[student.id] = registrations.filter(r => r.student_id === student.id && r.is_active && offerings.some(o => o.class_id === registrationClassId && o.subject_id === r.subject_id && o.is_active)).map(r => r.subject_id);
+    }
+    setRegistrationDraft(next);
+    setRegistrationPreview(false);
+  }, [registrationClassId, registrationDepartmentId, students, assignments, registrations, offerings]);
+
+  const toggleDraftSubject = (studentId: string, subjectId: string) => {
+    setRegistrationDraft(current => {
+      const selected = current[studentId] || [];
+      return { ...current, [studentId]: selected.includes(subjectId) ? selected.filter(id => id !== subjectId) : [...selected, subjectId] };
+    });
+    setRegistrationPreview(false);
+  };
+
+  const saveClassOfferings = async () => {
+    if (!isAdmin || !registrationClassId || !currentSession) return;
+    const selected = new Set(offeringSubjectIds);
+    const classStudentIds = students.filter(s => s.class_id === registrationClassId).map(s => s.id);
+    const removed = offerings.filter(o => o.class_id === registrationClassId && o.is_active && !selected.has(o.subject_id));
+    const blocked = registrations.some(r => r.is_active && classStudentIds.includes(r.student_id) && removed.some(o => o.subject_id === r.subject_id));
+    if (blocked) {
+      setError("Some subjects you are trying to remove already have active student registrations. First update those students' registrations, then remove the subject from this class.");
+      return;
+    }
+    setOfferingSaving(true); setError(""); setNotice("");
+    try {
+      for (const item of removed) {
+        const { error: updateError } = await supabase.from("class_subject_offerings").update({ is_active: false }).eq("id", item.id).eq("school_id", schoolId);
+        if (updateError) throw updateError;
+      }
+      if (offeringSubjectIds.length) {
+        const rows = offeringSubjectIds.map(subject_id => ({ school_id: schoolId, class_id: registrationClassId, subject_id, is_active: true, is_required_by_default: false }));
+        const { error: upsertError } = await supabase.from("class_subject_offerings").upsert(rows, { onConflict: "school_id,class_id,subject_id" });
+        if (upsertError) throw upsertError;
+      }
+      await load();
+      setNotice("Class subject offerings saved. These subjects are now available for individual student registration.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to save class subject offerings.");
+    } finally { setOfferingSaving(false); }
+  };
+
+  const saveStudentSubjectRegistrations = async () => {
+    if (!isAdmin || !currentSession || !registrationClassId || !registrationDepartmentId || !registrationStudents.length) return;
+    const withoutSubjects = registrationStudents.filter(student => !(registrationDraft[student.id] || []).length);
+    if (withoutSubjects.length) {
+      setError(`${withoutSubjects.length} student(s) have no subjects selected. Each student must have at least one registered subject.`);
+      return;
+    }
+    if (!offeredSubjects.length) { setError("Configure and save the class subject offerings first."); return; }
+    setRegistrationPreview(true);
+  };
+
+  const confirmStudentSubjectRegistrations = async () => {
+    if (!isAdmin || !currentSession || !registrationClassId) return;
+    const validSubjectIds = new Set(offeredSubjects.map(s => s.id));
+    const selectedRows = registrationStudents.flatMap(student => (registrationDraft[student.id] || []).filter(id => validSubjectIds.has(id)).map(subject_id => ({ school_id: schoolId, session_id: currentSession.id, student_id: student.id, subject_id, is_active: true })));
+    if (!selectedRows.length) { setError("No subject registrations are selected."); return; }
+    const currentActive = registrations.filter(r => r.is_active && registrationStudents.some(s => s.id === r.student_id) && validSubjectIds.has(r.subject_id));
+    const selectedKeys = new Set(selectedRows.map(r => `${r.student_id}:${r.subject_id}`));
+    const removals = currentActive.filter(r => !selectedKeys.has(`${r.student_id}:${r.subject_id}`));
+    if (!window.confirm(`Confirm ${selectedRows.length} student-subject registration(s) for ${classLabel(registrationClass!)} / ${departments.find(d => d.id === registrationDepartmentId)?.name}?\n\n${registrationStudents.length} student(s) will be covered. ${removals.length} previous active selection(s) will be marked inactive. This affects only ${currentSession.name}.`)) return;
+    setRegistrationSaving(true); setError(""); setNotice("");
+    try {
+      const { error: upsertError } = await supabase.from("student_subject_registrations").upsert(selectedRows, { onConflict: "school_id,session_id,student_id,subject_id" });
+      if (upsertError) throw upsertError;
+      for (const row of removals) {
+        const { error: updateError } = await supabase.from("student_subject_registrations").update({ is_active: false }).eq("id", row.id).eq("school_id", schoolId);
+        if (updateError) throw updateError;
+      }
+      await load();
+      setRegistrationPreview(false);
+      setNotice(`Saved ${selectedRows.length} student-subject registration(s) for ${classLabel(registrationClass!)}. Class activation remains separate and has not been switched on.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to save student subject registrations. If this is a partial save, refresh the page and review the grid before retrying.");
+    } finally { setRegistrationSaving(false); }
+  };
+
   const filtered = departments.filter(item =>
     `${item.name} ${item.description || ""}`.toLowerCase().includes(search.trim().toLowerCase())
   );
@@ -423,7 +564,7 @@ export default function Departments({ schoolId, isAdmin }: Props) {
         )}
         <p className="text-xs text-slate-500">
           Saving this preference does not activate individual subject registration for any class.
-          Class registration remains disabled until it is deliberately configured in a later step.
+          Individual subject registration is configured separately below and does not automatically switch score-entry behaviour.
         </p>
       </div>
 
@@ -503,6 +644,39 @@ export default function Departments({ schoolId, isAdmin }: Props) {
           </>
         )}
         <p className="text-xs text-slate-500">Changing a student's department updates only the selected current session. Assignments from previous academic sessions remain unchanged. Students are never assigned automatically.</p>
+      </div>
+
+      <div className="card p-5 md:p-6 space-y-5">
+        <div>
+          <div className="flex items-center gap-2"><BookOpen size={19} className="text-blue-600" /><h3 className="text-lg font-bold">Class subject offerings</h3></div>
+          <p className="text-sm text-slate-500 mt-1">Choose the subjects available to each senior class. Student registration can only use subjects offered to that class.</p>
+        </div>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <div><label className="label">Senior class</label><select className="field" value={registrationClassId} onChange={e => { setRegistrationClassId(e.target.value); setRegistrationPreview(false); }} disabled={!isAdmin || !currentSession}><option value="">Select senior class</option>{departmentalClasses.map(c => <option key={c.id} value={c.id}>{classLabel(c)}</option>)}</select></div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm"><span className="text-slate-500">Current session:</span> <strong>{currentSession?.name || "Not available"}</strong><br/><span className="text-slate-500">Open term:</span> <strong>{activeTerm?.term_name || (activeTermCount === 0 ? "No open term" : "Multiple open terms")}</strong></div>
+        </div>
+        {registrationClassId && <>
+          <div className="flex items-center justify-between gap-3"><h4 className="font-semibold">Subjects offered to {classLabel(registrationClass!)}</h4><span className="text-xs text-slate-500">{offeringSubjectIds.length} selected</span></div>
+          {subjects.filter(s => s.is_active).length === 0 ? <p className="text-sm text-amber-700 bg-amber-50 rounded-lg p-3">No active subjects found. Add subjects in the Subjects section first.</p> : <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">{subjects.filter(s => s.is_active).map(subject => <label key={subject.id} className="flex items-center gap-2 rounded-lg border border-slate-200 p-3 text-sm"><input type="checkbox" checked={offeringSubjectIds.includes(subject.id)} onChange={e => setOfferingSubjectIds(current => e.target.checked ? [...current, subject.id] : current.filter(id => id !== subject.id))} disabled={!isAdmin || offeringSaving}/><span className="font-medium">{subject.name}</span>{subject.short_code && <span className="text-xs text-slate-400">{subject.short_code}</span>}</label>)}</div>}
+          <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-slate-500">Changes are not saved until you press Save class offerings.</p><button className="btn btn-primary" onClick={() => void saveClassOfferings()} disabled={!isAdmin || offeringSaving || !currentSession || !registrationClassId}>{offeringSaving ? "Saving offerings..." : <><Save size={15}/> Save class offerings</>}</button></div>
+        </>}
+      </div>
+
+      <div className="card p-5 md:p-6 space-y-4">
+        <div><div className="flex items-center gap-2"><ClipboardCheck size={19} className="text-blue-600"/><h3 className="text-lg font-bold">Student subject registration</h3></div><p className="text-sm text-slate-500 mt-1">Choose a department and class. Each student's subjects can be selected independently. Your selections remain in this page until you preview and confirm them.</p></div>
+        {!currentSession ? <p className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">A single current academic session is required before registering subjects.</p> : <div className="grid sm:grid-cols-2 gap-3">
+          <div><label className="label">Department</label><select className="field" value={registrationDepartmentId} onChange={e => { setRegistrationDepartmentId(e.target.value); setRegistrationPreview(false); }} disabled={!isAdmin}><option value="">Select department</option>{departments.filter(d => d.is_active).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></div>
+          <div><label className="label">Senior class</label><select className="field" value={registrationClassId} onChange={e => { setRegistrationClassId(e.target.value); setRegistrationPreview(false); }} disabled={!isAdmin}><option value="">Select class</option>{departmentalClasses.map(c => <option key={c.id} value={c.id}>{classLabel(c)}</option>)}</select></div>
+        </div>}
+        {registrationClassId && registrationDepartmentId && registrationClass && <>
+          <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm text-slate-600"><strong>{registrationStudents.length}</strong> student(s) assigned to {departments.find(d => d.id === registrationDepartmentId)?.name} in {classLabel(registrationClass!)}</p><span className={`pill ${settingForRegistrationClass?.registration_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>{settingForRegistrationClass?.registration_ready ? "Class registration enabled" : "Not activated for score entry"}</span></div>
+          {!offeredSubjects.length ? <p className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">No active subject offerings are configured for this class. Select the class in Class Subject Offerings above, choose its subjects and save first.</p> : registrationStudents.length === 0 ? <p className="rounded-xl border border-dashed p-6 text-center text-sm text-slate-500">No active students are assigned to this department in this class. Complete Student Department Assignment first.</p> : <>
+            <div className="overflow-x-auto border border-slate-200 rounded-xl"><table className="table w-full min-w-[720px]"><thead><tr><th>Student</th><th>Admission no.</th>{offeredSubjects.map(subject => <th key={subject.id} className="text-center"><div>{subject.name}</div>{subject.short_code && <div className="text-xs font-normal text-slate-400">{subject.short_code}</div>}</th>)}<th>Selected</th></tr></thead><tbody>{registrationStudents.map(student => { const selected = registrationDraft[student.id] || []; return <tr key={student.id}><td className="font-semibold">{student.full_name}</td><td className="text-slate-500">{student.admission_number || "—"}</td>{offeredSubjects.map(subject => <td key={subject.id} className="text-center"><input type="checkbox" aria-label={`${student.full_name}: ${subject.name}`} checked={selected.includes(subject.id)} onChange={() => toggleDraftSubject(student.id, subject.id)} disabled={!isAdmin || registrationSaving || registrationPreview}/></td>)}<td className="text-center text-sm font-semibold">{selected.length}/{offeredSubjects.length}</td></tr>; })}</tbody></table></div>
+            <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-slate-500">{selectedRegistrationCount} subject selections across {draftStudentCount} student(s). At least one subject is required per student.</p><button className="btn btn-primary" onClick={() => void saveStudentSubjectRegistrations()} disabled={!isAdmin || registrationSaving || registrationPreview || !registrationStudents.length}>{registrationPreview ? "Preview open below" : "Preview registrations"}</button></div>
+            {registrationPreview && <div className="rounded-2xl border border-blue-200 bg-blue-50/60 p-4 space-y-3"><div><h4 className="font-bold">Review before confirming</h4><p className="text-sm text-slate-600 mt-1">{registrationStudents.length} student(s), {selectedRegistrationCount} subject registrations, {offeredSubjects.length} available subjects. Only this department, class and current session are affected.</p></div><div className="max-h-64 overflow-auto rounded-xl border border-blue-100 bg-white"><table className="table w-full"><thead><tr><th>Student</th><th>Selected subjects</th></tr></thead><tbody>{registrationStudents.map(student => <tr key={student.id}><td className="font-medium">{student.full_name}</td><td className="text-sm">{offeredSubjects.filter(subject => (registrationDraft[student.id] || []).includes(subject.id)).map(subject => subject.name).join(", ") || <span className="text-rose-600">None selected</span>}</td></tr>)}</tbody></table></div><div className="flex flex-wrap gap-2"><button className="btn btn-primary" onClick={() => void confirmStudentSubjectRegistrations()} disabled={registrationSaving}>{registrationSaving ? "Saving registrations..." : "Confirm and save registrations"}</button><button className="btn btn-light" onClick={() => setRegistrationPreview(false)} disabled={registrationSaving}>Back to editing</button></div></div>}
+          </>}
+        </>}
+        <p className="text-xs text-slate-500">Draft selections are held in this page only until confirmation. Confirmed records are stored per student and academic session. This update does not activate the class-level registration switch or change existing broadsheet/report-card behaviour.</p>
       </div>
 
       <div className="card p-5 md:p-6">

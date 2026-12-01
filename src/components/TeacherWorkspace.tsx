@@ -15,7 +15,7 @@ type StudentRow = { id: string; class_id: string; admission_number: string; full
 type AcademicTerm = { id: string; term_name: string; status: string; session_id: string };
 type GradingScale = { id: string; name: string; ca_max: number; exam_max: number; is_default: boolean };
 type ExistingScore = { id: string; student_id: string; ca_score: number; exam_score: number };
-type TeachingClass = { classInfo: ClassRow; assignments: Assignment[]; subjects: SubjectRow[]; isFormTeacher: boolean; students: StudentRow[] };
+type TeachingClass = { classInfo: ClassRow; assignments: Assignment[]; subjects: SubjectRow[]; isFormTeacher: boolean; students: StudentRow[]; registrationReady: boolean; registeredStudentIdsBySubject: Record<string, string[]> };
 type ScoreDraft = { ca: string; exam: string; reason: string };
 
 const classLabel = (item: ClassRow) => `${item.name}${item.arm ? ` ${item.arm}` : ""}`;
@@ -57,30 +57,58 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       if (!classIds.length) { setClasses([]); setSelectedClassId(""); return; }
 
       const subjectIds = [...new Set(assignments.map((item) => item.subject_id).filter((id): id is string => Boolean(id)))];
-      const [classResult, subjectResult, studentResult] = await Promise.all([
+      const [classResult, subjectResult, studentResult, sessionResult] = await Promise.all([
         supabase.from("classes").select("id,name,arm,level_order").eq("school_id", schoolId).in("id", classIds),
         subjectIds.length
           ? supabase.from("subjects").select("id,name,short_code").eq("school_id", schoolId).in("id", subjectIds).eq("is_active", true)
           : Promise.resolve({ data: [], error: null }),
         supabase.from("students").select("id,class_id,admission_number,full_name,gender,is_active")
           .eq("school_id", schoolId).in("class_id", classIds).eq("is_active", true).order("full_name", { ascending: true }),
+        supabase.from("academic_sessions").select("id").eq("school_id", schoolId).eq("is_current", true).maybeSingle(),
       ]);
       if (classResult.error) throw classResult.error;
       if (subjectResult.error) throw subjectResult.error;
       if (studentResult.error) throw studentResult.error;
+      if (sessionResult.error) throw sessionResult.error;
 
       const classRows = (classResult.data || []) as ClassRow[];
       const subjectRows = (subjectResult.data || []) as SubjectRow[];
       const studentRows = (studentResult.data || []) as StudentRow[];
+      let registrationSettings: Array<{ class_id: string; registration_ready: boolean }> = [];
+      let registrationRows: Array<{ student_id: string; subject_id: string }> = [];
+      if (sessionResult.data?.id && classRows.length) {
+        const studentIds = studentRows.map((student) => student.id);
+        const [settingsResult, registrationsResult] = await Promise.all([
+          supabase.from("class_session_registration_settings").select("class_id,registration_ready")
+            .eq("school_id", schoolId).eq("session_id", sessionResult.data.id).in("class_id", classRows.map((item) => item.id)),
+          studentIds.length
+            ? supabase.from("student_subject_registrations").select("student_id,subject_id")
+                .eq("school_id", schoolId).eq("session_id", sessionResult.data.id).eq("is_active", true).in("student_id", studentIds)
+            : Promise.resolve({ data: [], error: null }),
+        ]);
+        if (settingsResult.error) throw settingsResult.error;
+        if (registrationsResult.error) throw registrationsResult.error;
+        registrationSettings = (settingsResult.data || []) as Array<{ class_id: string; registration_ready: boolean }>;
+        registrationRows = (registrationsResult.data || []) as Array<{ student_id: string; subject_id: string }>;
+      }
       const nextClasses = classRows.map((classInfo) => {
         const ownAssignments = assignments.filter((item) => item.class_id === classInfo.id);
         const ids = ownAssignments.map((item) => item.subject_id).filter((id): id is string => Boolean(id));
+        const registrationReady = registrationSettings.some((setting) => setting.class_id === classInfo.id && setting.registration_ready);
+        const classStudentIds = new Set(studentRows.filter((student) => student.class_id === classInfo.id).map((student) => student.id));
+        const registeredStudentIdsBySubject: Record<string, string[]> = {};
+        registrationRows.forEach((row) => {
+          if (!classStudentIds.has(row.student_id)) return;
+          registeredStudentIdsBySubject[row.subject_id] = [...(registeredStudentIdsBySubject[row.subject_id] || []), row.student_id];
+        });
         return {
           classInfo,
           assignments: ownAssignments,
           subjects: subjectRows.filter((subject) => ids.includes(subject.id)),
           isFormTeacher: ownAssignments.some((item) => item.is_form_teacher),
           students: studentRows.filter((student) => student.class_id === classInfo.id),
+          registrationReady,
+          registeredStudentIdsBySubject,
         };
       }).sort((a, b) => (a.classInfo.level_order ?? 999) - (b.classInfo.level_order ?? 999) || a.classInfo.name.localeCompare(b.classInfo.name));
 
@@ -130,6 +158,11 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
   const selectedClass = classes.find((item) => item.classInfo.id === selectedClassId) || null;
   const availableSubjects = selectedClass?.subjects || [];
   const selectedSubject = availableSubjects.find((subject) => subject.id === selectedSubjectId) || null;
+  const studentsForSelectedSubject = useMemo(() => selectedClass
+    ? selectedClass.registrationReady
+      ? selectedClass.students.filter((student) => (selectedClass.registeredStudentIdsBySubject[selectedSubjectId] || []).includes(student.id))
+      : selectedClass.students
+    : [], [selectedClass, selectedSubjectId]);
   const selectedTerm = terms.find((term) => term.id === selectedTermId) || null;
   const scoreEntryOpen = selectedTerm?.status === "open" && Boolean(gradingScale);
 
@@ -158,7 +191,7 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
         map[score.student_id] = score;
         nextDrafts[score.student_id] = { ca: String(score.ca_score), exam: String(score.exam_score), reason: "" };
       });
-      selectedClass.students.forEach((student) => {
+      studentsForSelectedSubject.forEach((student) => {
         if (!nextDrafts[student.id]) nextDrafts[student.id] = { ca: "", exam: "", reason: "" };
       });
       setExistingScores(map); setDrafts(nextDrafts);
@@ -166,7 +199,7 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       setError(err instanceof Error ? err.message : "Unable to retrieve previously saved scores.");
       setExistingScores({}); setDrafts({});
     } finally { setScoresLoading(false); }
-  }, [schoolId, selectedClassId, selectedSubjectId, selectedTermId, selectedClass, supabase]);
+  }, [schoolId, selectedClassId, selectedSubjectId, selectedTermId, selectedClass, studentsForSelectedSubject, supabase]);
 
   useEffect(() => { void loadScores(); }, [loadScores]);
 
@@ -184,7 +217,7 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
     const pending: Array<{ student: StudentRow; ca: number; exam: number; reason: string; changed: boolean }> = [];
     const validationErrors: string[] = [];
 
-    for (const student of selectedClass.students) {
+    for (const student of studentsForSelectedSubject) {
       const draft = drafts[student.id] || { ca: "", exam: "", reason: "" };
       const existing = existingScores[student.id];
       const ca = numericValue(draft.ca);
@@ -315,13 +348,13 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       {selectedClass && !availableSubjects.length && <div className="py-8 text-center text-sm text-slate-500">You have no subject assignment for this class. Form-teacher assignments alone do not permit subject score entry.</div>}
       {selectedClass && selectedSubject && !selectedTerm && !academicLoading && !academicError && <div className="py-8 text-center text-sm text-slate-500">Select an open term to enter scores.</div>}
       {selectedClass && selectedSubject && selectedTerm && gradingScale && <>
-        <div className="flex flex-wrap items-center justify-between gap-2 mt-5 mb-3"><div><h4 className="font-semibold">{classLabel(selectedClass.classInfo)} · {selectedSubject.name}</h4><p className="text-xs text-slate-500">{selectedTerm.term_name} · {savedCount} of {selectedClass.students.length} students have saved scores for this subject.</p></div><span className={`pill ${scoreEntryOpen ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>{scoreEntryOpen ? "Score entry open" : "Read only"}</span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2 mt-5 mb-3"><div><h4 className="font-semibold">{classLabel(selectedClass.classInfo)} · {selectedSubject.name}</h4><p className="text-xs text-slate-500">{selectedTerm.term_name} · {savedCount} of {studentsForSelectedSubject.length} student(s) have saved scores for this subject.{selectedClass.registrationReady ? " Individual registration is active for this class." : " Legacy class-wide score entry is active."}</p></div><span className={`pill ${scoreEntryOpen ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>{scoreEntryOpen ? "Score entry open" : "Read only"}</span></div>
         {!scoreEntryOpen && <div className="mb-3 p-3 rounded-xl bg-slate-100 text-slate-600 text-sm flex gap-2"><LockKeyhole size={17}/>This term is not open. Scores cannot be submitted or corrected.</div>}
-        {scoresLoading ? <div className="py-10 text-center text-sm text-slate-400">Loading saved scores...</div> : selectedClass.students.length === 0 ? <div className="py-8 text-center text-sm text-slate-500">There are no active students in this class.</div> :
+        {scoresLoading ? <div className="py-10 text-center text-sm text-slate-400">Loading saved scores...</div> : studentsForSelectedSubject.length === 0 ? <div className="py-8 text-center text-sm text-slate-500">{selectedClass.registrationReady ? "No students in this class are actively registered for this subject." : "There are no active students in this class."}</div> :
           <div className="overflow-x-auto -mx-1">
             <table className="table w-full min-w-[680px]">
               <thead><tr><th>Student name</th><th>Student ID / Admission no.</th><th>CA score ({formatMax(gradingScale.ca_max)} max)</th><th>Examination score ({formatMax(gradingScale.exam_max)} max)</th></tr></thead>
-              <tbody>{selectedClass.students.map((student) => {
+              <tbody>{studentsForSelectedSubject.map((student) => {
                 const draft = drafts[student.id] || { ca: "", exam: "", reason: "" };
                 const existing = existingScores[student.id];
                 return <tr key={student.id}>
@@ -335,14 +368,14 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
           </div>}
         <div className="mt-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-t border-slate-100 pt-4">
           <p className="text-xs text-slate-500">Enter scores for as many students as needed, then save the entire class together. Existing scores only need saving when changed.</p>
-          <button type="button" className="btn btn-primary justify-center" onClick={() => void saveAllScores()} disabled={!scoreEntryOpen || scoresLoading || savingAll || !selectedClass.students.length}>
+          <button type="button" className="btn btn-primary justify-center" onClick={() => void saveAllScores()} disabled={!scoreEntryOpen || scoresLoading || savingAll || !studentsForSelectedSubject.length}>
             {savingAll ? <><RefreshCw size={15} className="animate-spin"/> Saving class scores...</> : <><Save size={15}/> Save all class scores</>}
           </button>
         </div>
-        {selectedClass.students.some((student) => {
+        {studentsForSelectedSubject.some((student) => {
           const existing = existingScores[student.id]; const draft = drafts[student.id];
           return existing && draft && (Number(existing.ca_score) !== numericValue(draft.ca) || Number(existing.exam_score) !== numericValue(draft.exam));
-        }) && <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4"><h5 className="font-semibold text-sm text-amber-900">Score correction reasons</h5><p className="text-xs text-amber-800 mt-1">A reason is required for every correction to an already saved score. Enter the reason against the affected student before saving.</p><div className="space-y-3 mt-3">{selectedClass.students.filter((student) => {
+        }) && <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4"><h5 className="font-semibold text-sm text-amber-900">Score correction reasons</h5><p className="text-xs text-amber-800 mt-1">A reason is required for every correction to an already saved score. Enter the reason against the affected student before saving.</p><div className="space-y-3 mt-3">{studentsForSelectedSubject.filter((student) => {
           const existing = existingScores[student.id]; const draft = drafts[student.id];
           return existing && draft && (Number(existing.ca_score) !== numericValue(draft.ca) || Number(existing.exam_score) !== numericValue(draft.exam));
         }).map((student) => <div key={student.id}><label className="label">{student.full_name} · {student.admission_number}</label><input className="field" value={drafts[student.id]?.reason || ""} onChange={(e) => updateDraft(student.id, "reason", e.target.value)} placeholder="Explain why these scores are being corrected" disabled={savingAll}/></div>)}</div></div>}
