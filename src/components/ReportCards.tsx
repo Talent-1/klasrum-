@@ -5,17 +5,17 @@ import { AlertCircle, Download, FileText, Printer, RefreshCw } from "lucide-reac
 import { createClient } from "@/lib/supabase/client";
 
 type Props = { schoolId: string; adminId: string; schoolName: string; logoUrl: string | null; principalName: string };
-type ClassRow = { id: string; name: string; arm: string | null };
+type ClassRow = { id: string; name: string; arm: string | null; level_order: number | null };
 type SessionRow = { id: string; name: string; is_current: boolean };
 type TermRow = { id: string; term_name: string; status: string; session_id: string };
 type Student = { id: string; full_name: string; admission_number: string; gender: string | null; date_of_birth: string | null };
 type Subject = { id: string; name: string };
-type ScoreRow = { student_id: string; subject_id: string; subject_name: string; ca_score: number; exam_score: number; subject_total: number; subject_grade: string | null; overall_total: number; average_score: number; class_position: number };
+type ScoreRow = { student_id: string; student_name?: string; admission_number?: string; subject_id: string; subject_name: string; ca_score: number | null; exam_score: number | null; subject_total: number | null; subject_grade: string | null; overall_total: number | null; average_score: number | null; class_position: number | null };
 type CommentRow = { student_id: string; form_teacher_comment: string | null; conduct: Record<string, unknown> | null };
 type PrincipalComment = { student_id: string; comment: string | null };
 type AttendanceRow = { student_id: string; attendance_date: string; status: string };
 type GradeBand = { grade: string; remark: string | null; min_score: number; max_score: number };
-type ReportStudent = Student & { registeredSubjectIds: string[]; scores: Record<string, ScoreRow>; overall: number | null; average: number | null; position: number | null; formComment: string; principalComment: string; conduct: Record<string, unknown>; present: number; absent: number };
+type ReportStudent = Student & { departmentName: string; registeredSubjectIds: string[]; scores: Record<string, ScoreRow>; overall: number | null; average: number | null; position: number | null; formComment: string; principalComment: string; conduct: Record<string, unknown>; present: number; absent: number };
 
 const initials = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 3).map((x) => x[0]).join("").toUpperCase() || "SCH";
 const fmt = (n: number | null | undefined) => n == null || !Number.isFinite(Number(n)) ? "—" : Number(n).toFixed(Number(n) % 1 ? 2 : 0);
@@ -53,7 +53,7 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
     (async () => {
       try {
         const [c, s, t] = await Promise.all([
-          supabase.from("classes").select("id,name,arm").eq("school_id", schoolId).order("level_order").order("name"),
+          supabase.from("classes").select("id,name,arm,level_order").eq("school_id", schoolId).order("level_order").order("name"),
           supabase.from("academic_sessions").select("id,name,is_current").eq("school_id", schoolId).order("name", { ascending: false }),
           supabase.from("academic_terms").select("id,term_name,status,session_id").eq("school_id", schoolId),
         ]);
@@ -73,7 +73,7 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
     setLoading(true); setError("");
     try {
       const selectedTermForLoad = terms.find((item) => item.id === termId);
-      const [studentRes, assignmentRes, sheetRes, commentsRes, principalRes, attendanceRes, formRes, scaleRes, schoolRes, settingRes] = await Promise.all([
+      const [studentRes, assignmentRes, sheetRes, commentsRes, principalRes, attendanceRes, formRes, scaleRes, schoolRes, settingRes, publicationRes] = await Promise.all([
         supabase.from("students").select("id,full_name,admission_number,gender,date_of_birth").eq("school_id", schoolId).eq("class_id", classId).eq("is_active", true).order("full_name"),
         supabase.from("teacher_assignments").select("subject_id").eq("school_id", schoolId).eq("class_id", classId).not("subject_id", "is", null),
         supabase.rpc("get_class_broadsheet", { p_class_id: classId, p_term_id: termId }),
@@ -82,41 +82,76 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
         supabase.from("attendance").select("student_id,attendance_date,status").eq("school_id", schoolId).eq("class_id", classId).eq("term_id", termId),
         supabase.from("teacher_assignments").select("teacher_id").eq("school_id", schoolId).eq("class_id", classId).eq("is_form_teacher", true).maybeSingle(),
         supabase.from("grading_scales").select("id").eq("school_id", schoolId).eq("is_default", true).maybeSingle(),
-        supabase.from("schools").select("name,logo_url,address,phone,email,principal_name").eq("id", schoolId).single(),
+        supabase.from("schools").select("name,logo_url,address,phone,email,principal_name,departmentalisation_start_level").eq("id", schoolId).single(),
         selectedTermForLoad?.session_id
           ? supabase.from("class_session_registration_settings").select("registration_ready").eq("school_id", schoolId).eq("session_id", selectedTermForLoad.session_id).eq("class_id", classId).maybeSingle()
           : Promise.resolve({ data: null, error: null } as any),
+        supabase.from("result_publications").select("snapshot,version,published_at").eq("school_id", schoolId).eq("term_id", termId).eq("class_id", classId).eq("is_current", true).maybeSingle(),
       ]);
-      for (const r of [studentRes, assignmentRes, sheetRes, commentsRes, principalRes, attendanceRes, formRes, scaleRes, schoolRes, settingRes]) if (r.error) throw r.error;
-      const isRegistrationReady = Boolean(settingRes.data?.registration_ready);
-      const activeStudentIds = ((studentRes.data || []) as Student[]).map((student) => student.id);
-      const registrationRes = isRegistrationReady && selectedTermForLoad?.session_id && activeStudentIds.length
+      for (const r of [studentRes, assignmentRes, sheetRes, commentsRes, principalRes, attendanceRes, formRes, scaleRes, schoolRes, settingRes, publicationRes]) if (r.error) throw r.error;
+      const selectedClassRow = classes.find((row) => row.id === classId);
+      const departmentalisationStartLevel = schoolRes.data?.departmentalisation_start_level == null ? null : Number(schoolRes.data.departmentalisation_start_level);
+      const publicationSnapshot = publicationRes.data?.snapshot as { registration_ready?: boolean; rows?: ScoreRow[]; registrations?: Array<{ student_id: string; subject_id: string; is_active?: boolean }>; departments?: Array<{ student_id: string; department_id: string }> } | null;
+      const isRegistrationReady = publicationSnapshot
+        ? Boolean(publicationSnapshot.registration_ready)
+        : Boolean(settingRes.data?.registration_ready)
+          && departmentalisationStartLevel !== null
+          && selectedClassRow?.level_order != null
+          && selectedClassRow.level_order >= departmentalisationStartLevel;
+      const activeStudentIds = publicationSnapshot?.rows?.length
+        ? [...new Set(publicationSnapshot.rows.map(row => row.student_id))]
+        : ((studentRes.data || []) as Student[]).map((student) => student.id);
+      const registrationRes = !publicationSnapshot && isRegistrationReady && selectedTermForLoad?.session_id && activeStudentIds.length
         ? await supabase.from("student_subject_registrations").select("student_id,subject_id").eq("school_id", schoolId).eq("session_id", selectedTermForLoad.session_id).eq("is_active", true).in("student_id", activeStudentIds)
-        : { data: [], error: null } as any;
+        : { data: publicationSnapshot?.registrations || [], error: null } as any;
       if (registrationRes.error) throw registrationRes.error;
       const registrationRows = (registrationRes.data || []) as Array<{ student_id: string; subject_id: string }>;
-      const ids = isRegistrationReady
-        ? [...new Set(registrationRows.map((x) => x.subject_id))]
-        : [...new Set((assignmentRes.data || []).map((x: any) => x.subject_id).filter(Boolean))];
+      const snapshotScoreRows = publicationSnapshot?.rows || null;
+      const ids = publicationSnapshot
+        ? [...new Set((snapshotScoreRows || []).map((x: any) => x.subject_id))]
+        : isRegistrationReady
+          ? [...new Set(registrationRows.map((x) => x.subject_id))]
+          : [...new Set((assignmentRes.data || []).map((x: any) => x.subject_id).filter(Boolean))];
       const registeredByStudent = new Map<string, string[]>();
       registrationRows.forEach((row) => registeredByStudent.set(row.student_id, [...(registeredByStudent.get(row.student_id) || []), row.subject_id]));
+      let departmentByStudent = new Map<string, string>();
+      if (isRegistrationReady && activeStudentIds.length && selectedTermForLoad?.session_id) {
+        const membershipRows = publicationSnapshot?.departments || await (async () => {
+          const membershipRes = await supabase.from("student_session_departments").select("student_id,department_id")
+            .eq("school_id", schoolId).eq("session_id", selectedTermForLoad.session_id).in("student_id", activeStudentIds);
+          if (membershipRes.error) throw membershipRes.error;
+          return (membershipRes.data || []) as Array<{ student_id: string; department_id: string }>;
+        })();
+        const departmentIds = [...new Set(membershipRows.map((row) => row.department_id))];
+        if (departmentIds.length) {
+          const departmentRes = await supabase.from("departments").select("id,name").eq("school_id", schoolId).in("id", departmentIds);
+          if (departmentRes.error) throw departmentRes.error;
+          const departmentNames = new Map<string, string>((departmentRes.data || []).map((row: { id: string; name: string }) => [row.id, row.name] as [string, string]));
+          departmentByStudent = new Map<string, string>(membershipRows.map((row) => [row.student_id, departmentNames.get(row.department_id) || ""] as [string, string]));
+        }
+      }
       const [subjectRes, teacherRes, bandRes] = await Promise.all([
         ids.length ? supabase.from("subjects").select("id,name").eq("school_id", schoolId).in("id", ids).order("name") : Promise.resolve({ data: [], error: null } as any),
         formRes.data?.teacher_id ? supabase.from("profiles").select("full_name").eq("school_id", schoolId).eq("id", formRes.data.teacher_id).maybeSingle() : Promise.resolve({ data: null, error: null } as any),
         scaleRes.data?.id ? supabase.from("grade_bands").select("grade,remark,min_score,max_score").eq("school_id", schoolId).eq("grading_scale_id", scaleRes.data.id).order("min_score") : Promise.resolve({ data: [], error: null } as any),
       ]);
       if (subjectRes.error) throw subjectRes.error; if (teacherRes.error) throw teacherRes.error; if (bandRes.error) throw bandRes.error;
-      const scoreRows = (sheetRes.data || []) as ScoreRow[];
+      const scoreRows = (snapshotScoreRows || sheetRes.data || []) as ScoreRow[];
       const scoreMap = new Map<string, Record<string, ScoreRow>>();
       for (const row of scoreRows) { const map = scoreMap.get(row.student_id) || {}; map[row.subject_id] = row; scoreMap.set(row.student_id, map); }
-      const comments = new Map((commentsRes.data || []).map((x: CommentRow) => [x.student_id, x]));
-      const principals = new Map((principalRes.data || []).map((x: PrincipalComment) => [x.student_id, x.comment || ""]));
+      const comments = new Map<string, CommentRow>((commentsRes.data || []).map((x: CommentRow) => [x.student_id, x] as [string, CommentRow]));
+      const principals = new Map<string, string>((principalRes.data || []).map((x: PrincipalComment) => [x.student_id, x.comment || ""] as [string, string]));
       const attendance = (attendanceRes.data || []) as AttendanceRow[];
-      const built = ((studentRes.data || []) as Student[]).map((st) => {
+      const rosterById = new Map<string, Student>(((studentRes.data || []) as Student[]).map(student => [student.id, student] as [string, Student]));
+      for (const row of scoreRows) {
+        if (!rosterById.has(row.student_id)) rosterById.set(row.student_id, { id: row.student_id, full_name: row.student_name || "Student", admission_number: row.admission_number || "—", gender: null, date_of_birth: null });
+      }
+      const reportRoster = [...rosterById.values()];
+      const built = reportRoster.map((st) => {
         const rows = attendance.filter((a) => a.student_id === st.id);
         const summary = comments.get(st.id);
         const first = scoreRows.find((x) => x.student_id === st.id);
-        return { ...st, registeredSubjectIds: isRegistrationReady ? (registeredByStudent.get(st.id) || []) : ids, scores: scoreMap.get(st.id) || {}, overall: first ? Number(first.overall_total) : null, average: first ? Number(first.average_score) : null, position: first ? Number(first.class_position) : null, formComment: summary?.form_teacher_comment || "", principalComment: principals.get(st.id) || "", conduct: (summary?.conduct || {}) as Record<string, unknown>, present: rows.filter((a) => ["present", "late"].includes(a.status)).length, absent: rows.filter((a) => a.status === "absent").length };
+        return { ...st, departmentName: departmentByStudent.get(st.id) || "", registeredSubjectIds: isRegistrationReady ? (registeredByStudent.get(st.id) || []) : ids, scores: scoreMap.get(st.id) || {}, overall: first?.overall_total == null ? null : Number(first.overall_total), average: first?.average_score == null ? null : Number(first.average_score), position: first?.class_position == null ? null : Number(first.class_position), formComment: summary?.form_teacher_comment || "", principalComment: principals.get(st.id) || "", conduct: (summary?.conduct || {}) as Record<string, unknown>, present: rows.filter((a) => ["present", "late"].includes(a.status)).length, absent: rows.filter((a) => a.status === "absent").length };
       });
       setSubjects((subjectRes.data || []) as Subject[]); setStudents(built); setBands((bandRes.data || []) as GradeBand[]); setFormTeacher(teacherRes.data?.full_name || "Not assigned"); setRegistrationReady(isRegistrationReady);
       setSchoolAddress(schoolRes.data?.address || ""); setSchoolPhone(schoolRes.data?.phone || ""); setSchoolEmail(schoolRes.data?.email || ""); setSchoolPrincipal(schoolRes.data?.principal_name || principalName);
@@ -124,7 +159,7 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
       if (!selectedStudentId && built[0]) setSelectedStudentId(built[0].id);
     } catch (e) { setError(e instanceof Error ? e.message : "Unable to populate report cards."); }
     finally { setLoading(false); }
-  }, [schoolId, classId, termId, terms, supabase, selectedStudentId]);
+  }, [schoolId, classId, termId, terms, classes, supabase, selectedStudentId]);
 
   useEffect(() => { void loadReports(); }, [loadReports]);
   const selectedClass = classes.find((x) => x.id === classId);
@@ -133,7 +168,7 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
   const currentStudent = students.find((x) => x.id === selectedStudentId) || students[0];
   const classDays = totalSchoolDays;
   const getRemark = (score: ScoreRow | undefined) => {
-    if (!score) return "Outstanding";
+    if (!score || score.subject_total == null) return "—";
     return bands.find((b) => Number(score.subject_total) >= Number(b.min_score) && (Number(score.subject_total) < Number(b.max_score) || Number(score.subject_total) === Number(b.max_score) && b === bands[bands.length - 1]))?.remark || "—";
   };
   useEffect(() => { setPrincipalDraft(currentStudent?.principalComment || ""); setPrincipalNotice(""); }, [currentStudent?.id, currentStudent?.principalComment]);
@@ -188,8 +223,8 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
     return (
     <article key={student.id} className="bg-white border border-slate-200 shadow-sm rounded-xl p-5 md:p-8 max-w-[900px] mx-auto text-slate-900 report-page">
       <header className="text-center border-b-2 border-slate-800 pb-4"><div className="flex items-center justify-center gap-4">{logoUrl ? <img src={logoUrl} alt="School logo" className="w-16 h-16 object-contain"/> : <div className="w-16 h-16 rounded-full border-2 border-slate-700 grid place-items-center font-black text-lg">{initials(schoolName)}</div>}<div><h1 className="text-2xl font-black uppercase tracking-wide">{schoolName}</h1><p className="text-xs mt-1">{schoolAddress || "School address not yet configured"}{schoolPhone ? ` · ${schoolPhone}` : ""}{schoolEmail ? ` · ${schoolEmail}` : ""}</p><p className="text-sm font-bold mt-2 tracking-[.2em]">STUDENT TERMINAL REPORT</p></div></div></header>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-2 text-xs border-b border-slate-300 py-4"><div><b>Student:</b> {student.full_name}</div><div><b>Admission No:</b> {student.admission_number}</div><div><b>Class:</b> {selectedClass?.name} {selectedClass?.arm}</div><div><b>Gender:</b> {student.gender || "—"}</div><div><b>Session:</b> {selectedSession?.name || "—"}</div><div><b>Term:</b> {selectedTerm?.term_name || "—"}</div><div><b>Form Teacher:</b> {formTeacher}</div><div><b>Class Size:</b> {students.length}</div></div>
-      <h3 className="font-bold text-sm mt-4 mb-2">Academic Performance</h3><table className="w-full text-xs border-collapse"><thead><tr className="bg-slate-100"><th className="border border-slate-400 p-2 text-left">Subject</th><th className="border border-slate-400 p-2">CA</th><th className="border border-slate-400 p-2">Exam</th><th className="border border-slate-400 p-2">Total</th><th className="border border-slate-400 p-2">Grade</th><th className="border border-slate-400 p-2">Remark</th></tr></thead><tbody>{reportSubjects.map((sub) => { const sc = student.scores[sub.id]; return <tr key={sub.id}><td className="border border-slate-400 p-2">{sub.name}</td><td className="border border-slate-400 p-2 text-center">{sc ? fmt(Number(sc.ca_score)) : "—"}</td><td className="border border-slate-400 p-2 text-center">{sc ? fmt(Number(sc.exam_score)) : "—"}</td><td className="border border-slate-400 p-2 text-center font-bold">{sc ? fmt(Number(sc.subject_total)) : "—"}</td><td className="border border-slate-400 p-2 text-center">{sc?.subject_grade || "—"}</td><td className="border border-slate-400 p-2">{getRemark(sc)}</td></tr>; })}</tbody></table>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-2 text-xs border-b border-slate-300 py-4"><div><b>Student:</b> {student.full_name}</div><div><b>Admission No:</b> {student.admission_number}</div><div><b>Class:</b> {selectedClass?.name} {selectedClass?.arm}</div><div><b>Gender:</b> {student.gender || "—"}</div>{registrationReady && <div><b>Department:</b> {student.departmentName || "—"}</div>}<div><b>Session:</b> {selectedSession?.name || "—"}</div><div><b>Term:</b> {selectedTerm?.term_name || "—"}</div><div><b>Form Teacher:</b> {formTeacher}</div><div><b>Class Size:</b> {students.length}</div></div>
+      <h3 className="font-bold text-sm mt-4 mb-2">Academic Performance</h3><table className="w-full text-xs border-collapse"><thead><tr className="bg-slate-100"><th className="border border-slate-400 p-2 text-left">Subject</th><th className="border border-slate-400 p-2">CA</th><th className="border border-slate-400 p-2">Exam</th><th className="border border-slate-400 p-2">Total</th><th className="border border-slate-400 p-2">Grade</th><th className="border border-slate-400 p-2">Remark</th></tr></thead><tbody>{reportSubjects.map((sub) => { const sc = student.scores[sub.id]; return <tr key={sub.id}><td className="border border-slate-400 p-2">{sub.name}</td><td className="border border-slate-400 p-2 text-center">{sc ? fmt(sc.ca_score) : "—"}</td><td className="border border-slate-400 p-2 text-center">{sc ? fmt(sc.exam_score) : "—"}</td><td className="border border-slate-400 p-2 text-center font-bold">{sc ? fmt(sc.subject_total) : "—"}</td><td className="border border-slate-400 p-2 text-center">{sc?.subject_grade || "—"}</td><td className="border border-slate-400 p-2">{getRemark(sc)}</td></tr>; })}</tbody></table>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 text-xs"><div className="border border-slate-400 p-2"><b>Aggregate Total</b><div className="text-lg font-black">{fmt(student.overall)}</div></div><div className="border border-slate-400 p-2"><b>Average</b><div className="text-lg font-black">{fmt(student.average)}%</div></div><div className="border border-slate-400 p-2"><b>Class Position</b><div className="text-lg font-black">{ordinal(student.position)}</div></div><div className="border border-slate-400 p-2"><b>Subjects Offered</b><div className="text-lg font-black">{reportSubjects.length}</div></div></div>
       <div className="grid sm:grid-cols-2 gap-4 mt-4 text-xs"><div className="border border-slate-300 p-3"><b>Attendance</b><div className="grid grid-cols-3 gap-2 mt-2"><span>School days: {classDays || "—"}</span><span>Present: {student.present}</span><span>Absent: {student.absent}</span></div></div><div className="border border-slate-300 p-3"><b>Affective / Psychomotor Traits</b><div className="grid grid-cols-2 gap-1 mt-2">{Object.entries(student.conduct || {}).length ? Object.entries(student.conduct).map(([k,v]) => <span key={k}>{k.replaceAll("_", " ")}: <b>{String(v)}</b></span>) : <span className="text-slate-500">Not yet assessed</span>}</div></div></div>
       <div className="mt-4 grid sm:grid-cols-2 gap-4 text-xs"><div className="border border-slate-300 p-3 min-h-20"><b>Form Teacher's Comment</b><p className="mt-2 whitespace-pre-wrap">{student.formComment || "No form-teacher comment recorded."}</p><p className="mt-4">Name: {formTeacher}</p></div><div className="border border-slate-300 p-3 min-h-20"><b>Principal's Comment</b><p className="mt-2 whitespace-pre-wrap">{student.principalComment || "No principal's comment recorded."}</p><p className="mt-4">Name: {schoolPrincipal || principalName || "School Administrator"}</p></div></div>
@@ -242,7 +277,7 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-black">Terminal report cards</h2>
-          <p className="text-sm text-slate-500 mt-1">Automatically populated from My Teaching scores, the class broadsheet and saved comments.</p>
+          <p className="text-sm text-slate-500 mt-1">Automatically populated from the class broadsheet and saved comments. Published classes use their immutable result snapshot.</p>
         </div>
         <button className="btn btn-light" onClick={() => void loadReports()} disabled={loading}>
           <RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh data

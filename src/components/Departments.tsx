@@ -36,6 +36,7 @@ type SubjectRecord = { id: string; name: string; short_code: string | null; is_a
 type SubjectOffering = { id: string; class_id: string; subject_id: string; is_required_by_default: boolean; is_active: boolean };
 type SubjectRegistration = { id: string; student_id: string; subject_id: string; is_active: boolean };
 type ClassRegistrationSetting = { id: string; class_id: string; registration_ready: boolean };
+type AveragePolicy = { id: string; level_order: number; mode: "selected" | "compulsory_best" | "all_registered"; subjects_to_count: number | null; minimum_registered_subjects: number };
 type StudentDepartmentAssignment = {
   id: string;
   student_id: string;
@@ -61,6 +62,10 @@ export default function Departments({ schoolId, isAdmin }: Props) {
   const [offerings, setOfferings] = useState<SubjectOffering[]>([]);
   const [registrations, setRegistrations] = useState<SubjectRegistration[]>([]);
   const [classSettings, setClassSettings] = useState<ClassRegistrationSetting[]>([]);
+  const [averagePolicies, setAveragePolicies] = useState<AveragePolicy[]>([]);
+  const [averageSubjectCount, setAverageSubjectCount] = useState("9");
+  const [averagePolicySaving, setAveragePolicySaving] = useState(false);
+  const [activationSaving, setActivationSaving] = useState(false);
   const [registrationClassId, setRegistrationClassId] = useState("");
   const [registrationDepartmentId, setRegistrationDepartmentId] = useState("");
   const [offeringSubjectIds, setOfferingSubjectIds] = useState<string[]>([]);
@@ -127,6 +132,7 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       let offeringRows: SubjectOffering[] = [];
       let registrationRows: SubjectRegistration[] = [];
       let settingRows: ClassRegistrationSetting[] = [];
+      let averagePolicyRows: AveragePolicy[] = [];
       const [subjectResult, offeringResult] = await Promise.all([
         supabase.from("subjects").select("id,name,short_code,is_active").eq("school_id", schoolId).order("name", { ascending: true }),
         supabase.from("class_subject_offerings").select("id,class_id,subject_id,is_required_by_default,is_active").eq("school_id", schoolId),
@@ -134,20 +140,23 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       if (subjectResult.error) throw subjectResult.error;
       if (offeringResult.error) throw offeringResult.error;
       if (activeSession) {
-        const [assignmentResult, termResult, registrationResult, settingResult] = await Promise.all([
+        const [assignmentResult, termResult, registrationResult, settingResult, policyResult] = await Promise.all([
           supabase.from("student_session_departments").select("id,student_id,department_id").eq("school_id", schoolId).eq("session_id", activeSession.id),
           supabase.from("academic_terms").select("id,session_id,term_name,status").eq("school_id", schoolId).eq("session_id", activeSession.id).eq("status", "open"),
           supabase.from("student_subject_registrations").select("id,student_id,subject_id,is_active").eq("school_id", schoolId).eq("session_id", activeSession.id),
           supabase.from("class_session_registration_settings").select("id,class_id,registration_ready").eq("school_id", schoolId).eq("session_id", activeSession.id),
+          supabase.from("average_policies").select("id,level_order,mode,subjects_to_count,minimum_registered_subjects").eq("school_id", schoolId).eq("session_id", activeSession.id),
         ]);
         if (assignmentResult.error) throw assignmentResult.error;
         if (termResult.error) throw termResult.error;
         if (registrationResult.error) throw registrationResult.error;
         if (settingResult.error) throw settingResult.error;
+        if (policyResult.error) throw policyResult.error;
         assignmentRows = (assignmentResult.data || []) as StudentDepartmentAssignment[];
         termRows = (termResult.data || []) as AcademicTerm[];
         registrationRows = (registrationResult.data || []) as SubjectRegistration[];
         settingRows = (settingResult.data || []) as ClassRegistrationSetting[];
+        averagePolicyRows = (policyResult.data || []) as AveragePolicy[];
       }
 
       setDepartments((departmentResult.data || []) as Department[]);
@@ -162,6 +171,7 @@ export default function Departments({ schoolId, isAdmin }: Props) {
       setOfferings((offeringResult.data || []) as SubjectOffering[]);
       setRegistrations(registrationRows);
       setClassSettings(settingRows);
+      setAveragePolicies(averagePolicyRows);
       setSelectedStudentIds([]);
       setRegistrationPreview(false);
       const configured = schoolResult.data?.departmentalisation_start_level;
@@ -349,6 +359,13 @@ export default function Departments({ schoolId, isAdmin }: Props) {
   const offeredSubjects = useMemo(() => activeClassOfferings.map(o => subjects.find(s => s.id === o.subject_id)).filter((s): s is SubjectRecord => Boolean(s)), [activeClassOfferings, subjects]);
   const settingForRegistrationClass = classSettings.find(x => x.class_id === registrationClassId);
   const selectedRegistrationCount = registrationStudents.reduce((sum, student) => sum + (registrationDraft[student.id] || []).length, 0);
+  const registrationCounts = registrationStudents.map(student => ({ student, count: (registrationDraft[student.id] || []).length }));
+  const belowMinimum = registrationCounts.filter(item => item.count < 9);
+  const allStudentsInRegistrationClass = students.filter(student => student.class_id === registrationClassId);
+  const savedRegistrationCounts = allStudentsInRegistrationClass.map(student => ({ student, count: registrations.filter(r => r.student_id === student.id && r.is_active).length }));
+  const savedBelowMinimum = savedRegistrationCounts.filter(item => item.count < 9);
+  const averagePolicyForClass = registrationClass ? averagePolicies.find(policy => policy.level_order === registrationClass.level_order) : undefined;
+  useEffect(() => { if (averagePolicyForClass?.subjects_to_count != null) setAverageSubjectCount(String(averagePolicyForClass.subjects_to_count)); }, [averagePolicyForClass?.id, averagePolicyForClass?.subjects_to_count]);
   const draftStudentCount = registrationStudents.filter(student => (registrationDraft[student.id] || []).length > 0).length;
 
   useEffect(() => {
@@ -405,9 +422,9 @@ export default function Departments({ schoolId, isAdmin }: Props) {
 
   const saveStudentSubjectRegistrations = async () => {
     if (!isAdmin || !currentSession || !registrationClassId || !registrationDepartmentId || !registrationStudents.length) return;
-    const withoutSubjects = registrationStudents.filter(student => !(registrationDraft[student.id] || []).length);
-    if (withoutSubjects.length) {
-      setError(`${withoutSubjects.length} student(s) have no subjects selected. Each student must have at least one registered subject.`);
+    const underNine = registrationStudents.filter(student => (registrationDraft[student.id] || []).length < 9);
+    if (underNine.length) {
+      setError(`${underNine.length} student(s) have fewer than the compulsory 9 registered subjects. Every student must have at least 9 before registrations can be confirmed.`);
       return;
     }
     if (!offeredSubjects.length) { setError("Configure and save the class subject offerings first."); return; }
@@ -416,6 +433,8 @@ export default function Departments({ schoolId, isAdmin }: Props) {
 
   const confirmStudentSubjectRegistrations = async () => {
     if (!isAdmin || !currentSession || !registrationClassId) return;
+    const underNine = registrationStudents.filter(student => (registrationDraft[student.id] || []).length < 9);
+    if (underNine.length) { setError(`${underNine.length} student(s) have fewer than 9 subjects. Nothing was saved.`); return; }
     const validSubjectIds = new Set(offeredSubjects.map(s => s.id));
     const selectedRows = registrationStudents.flatMap(student => (registrationDraft[student.id] || []).filter(id => validSubjectIds.has(id)).map(subject_id => ({ school_id: schoolId, session_id: currentSession.id, student_id: student.id, subject_id, is_active: true })));
     if (!selectedRows.length) { setError("No subject registrations are selected."); return; }
@@ -437,6 +456,42 @@ export default function Departments({ schoolId, isAdmin }: Props) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to save student subject registrations. If this is a partial save, refresh the page and review the grid before retrying.");
     } finally { setRegistrationSaving(false); }
+  };
+
+  const saveAveragePolicy = async () => {
+    if (!isAdmin || !currentSession || !registrationClass || registrationClass.level_order == null) return;
+    const count = Number(averageSubjectCount);
+    if (!Number.isInteger(count) || count < 9) { setError("The average must count at least 9 subjects. Choose 9 or more."); return; }
+    const insufficient = allStudentsInRegistrationClass.filter(student => registrations.filter(row => row.student_id === student.id && row.is_active).length < count);
+    if (insufficient.length) { setError(`${insufficient.length} student(s) have fewer than ${count} registered subjects. The average cannot count more subjects than each student has registered.`); return; }
+    setAveragePolicySaving(true); setError(""); setNotice("");
+    try {
+      const { error: policyError } = await supabase.from("average_policies").upsert({
+        school_id: schoolId, session_id: currentSession.id, level_order: registrationClass.level_order,
+        mode: "compulsory_best", subjects_to_count: count, minimum_registered_subjects: 9,
+      }, { onConflict: "school_id,session_id,level_order" });
+      if (policyError) throw policyError;
+      await load();
+      setNotice(`Average policy saved: the best ${count} registered subjects will count, with a compulsory minimum registration of 9.`);
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to save the average policy."); }
+    finally { setAveragePolicySaving(false); }
+  };
+
+  const activateClassRegistration = async () => {
+    if (!isAdmin || !currentSession || !registrationClass || !allStudentsInRegistrationClass.length) return;
+    if (savedBelowMinimum.length) { setError(`${savedBelowMinimum.length} student(s) have fewer than 9 active subject registrations. Complete their registrations before activation.`); return; }
+    if (!averagePolicyForClass) { setError("Configure and save the average policy for this class level before activation."); return; }
+    if (!window.confirm(`Activate individual subject registration for ${classLabel(registrationClass)} in ${currentSession.name}? Teachers will then see only students registered for their assigned subject. This does not change existing scores.`)) return;
+    setActivationSaving(true); setError(""); setNotice("");
+    try {
+      const { error: activationError } = await supabase.from("class_session_registration_settings").upsert({
+        school_id: schoolId, session_id: currentSession.id, class_id: registrationClass.id, registration_ready: true,
+      }, { onConflict: "school_id,session_id,class_id" });
+      if (activationError) throw activationError;
+      await load();
+      setNotice(`${classLabel(registrationClass)} is now activated for individual subject registration. Existing score records have not been deleted or rewritten.`);
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to activate individual registration for this class."); }
+    finally { setActivationSaving(false); }
   };
 
   const filtered = departments.filter(item =>
@@ -672,11 +727,20 @@ export default function Departments({ schoolId, isAdmin }: Props) {
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm text-slate-600"><strong>{registrationStudents.length}</strong> student(s) assigned to {departments.find(d => d.id === registrationDepartmentId)?.name} in {classLabel(registrationClass!)}</p><span className={`pill ${settingForRegistrationClass?.registration_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>{settingForRegistrationClass?.registration_ready ? "Class registration enabled" : "Not activated for score entry"}</span></div>
           {!offeredSubjects.length ? <p className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">No active subject offerings are configured for this class. Select the class in Class Subject Offerings above, choose its subjects and save first.</p> : registrationStudents.length === 0 ? <p className="rounded-xl border border-dashed p-6 text-center text-sm text-slate-500">No active students are assigned to this department in this class. Complete Student Department Assignment first.</p> : <>
             <div className="overflow-x-auto border border-slate-200 rounded-xl"><table className="table w-full min-w-[720px]"><thead><tr><th>Student</th><th>Admission no.</th>{offeredSubjects.map(subject => <th key={subject.id} className="text-center"><div>{subject.name}</div>{subject.short_code && <div className="text-xs font-normal text-slate-400">{subject.short_code}</div>}</th>)}<th>Selected</th></tr></thead><tbody>{registrationStudents.map(student => { const selected = registrationDraft[student.id] || []; return <tr key={student.id}><td className="font-semibold">{student.full_name}</td><td className="text-slate-500">{student.admission_number || "—"}</td>{offeredSubjects.map(subject => <td key={subject.id} className="text-center"><input type="checkbox" aria-label={`${student.full_name}: ${subject.name}`} checked={selected.includes(subject.id)} onChange={() => toggleDraftSubject(student.id, subject.id)} disabled={!isAdmin || registrationSaving || registrationPreview}/></td>)}<td className="text-center text-sm font-semibold">{selected.length}/{offeredSubjects.length}</td></tr>; })}</tbody></table></div>
-            <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-slate-500">{selectedRegistrationCount} subject selections across {draftStudentCount} student(s). At least one subject is required per student.</p><button className="btn btn-primary" onClick={() => void saveStudentSubjectRegistrations()} disabled={!isAdmin || registrationSaving || registrationPreview || !registrationStudents.length}>{registrationPreview ? "Preview open below" : "Preview registrations"}</button></div>
+            <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-slate-500">{selectedRegistrationCount} subject selections across {draftStudentCount} student(s). At least 9 subjects are compulsory for every student. {belowMinimum.length > 0 ? `${belowMinimum.length} student(s) currently need more subjects.` : "All students meet the minimum."}</p><button className="btn btn-primary" onClick={() => void saveStudentSubjectRegistrations()} disabled={!isAdmin || registrationSaving || registrationPreview || !registrationStudents.length}>{registrationPreview ? "Preview open below" : "Preview registrations"}</button></div>
             {registrationPreview && <div className="rounded-2xl border border-blue-200 bg-blue-50/60 p-4 space-y-3"><div><h4 className="font-bold">Review before confirming</h4><p className="text-sm text-slate-600 mt-1">{registrationStudents.length} student(s), {selectedRegistrationCount} subject registrations, {offeredSubjects.length} available subjects. Only this department, class and current session are affected.</p></div><div className="max-h-64 overflow-auto rounded-xl border border-blue-100 bg-white"><table className="table w-full"><thead><tr><th>Student</th><th>Selected subjects</th></tr></thead><tbody>{registrationStudents.map(student => <tr key={student.id}><td className="font-medium">{student.full_name}</td><td className="text-sm">{offeredSubjects.filter(subject => (registrationDraft[student.id] || []).includes(subject.id)).map(subject => subject.name).join(", ") || <span className="text-rose-600">None selected</span>}</td></tr>)}</tbody></table></div><div className="flex flex-wrap gap-2"><button className="btn btn-primary" onClick={() => void confirmStudentSubjectRegistrations()} disabled={registrationSaving}>{registrationSaving ? "Saving registrations..." : "Confirm and save registrations"}</button><button className="btn btn-light" onClick={() => setRegistrationPreview(false)} disabled={registrationSaving}>Back to editing</button></div></div>}
           </>}
         </>}
-        <p className="text-xs text-slate-500">Draft selections are held in this page only until confirmation. Confirmed records are stored per student and academic session. This update does not activate the class-level registration switch or change existing broadsheet/report-card behaviour.</p>
+        {registrationClass && <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div><h4 className="font-bold">Average calculation and class activation</h4><p className="text-xs text-slate-500 mt-1">Registration minimum is always 9. The school chooses how many registered subjects count towards the average.</p></div>
+          <div className="grid sm:grid-cols-[1fr_auto] gap-3 items-end">
+            <div><label className="label">Number of subjects to count in the average (minimum 9)</label><input className="field" type="number" min={9} step={1} value={averageSubjectCount} onChange={e => setAverageSubjectCount(e.target.value)} /></div>
+            <button className="btn btn-light" onClick={() => void saveAveragePolicy()} disabled={!isAdmin || averagePolicySaving || !currentSession || !registrationStudents.length}>{averagePolicySaving ? "Saving policy..." : "Save average policy"}</button>
+          </div>
+          <p className="text-xs text-slate-500">{averagePolicyForClass ? `Saved policy: best ${averagePolicyForClass.subjects_to_count ?? "all"} subjects; minimum ${averagePolicyForClass.minimum_registered_subjects} registrations.` : "No average policy has been saved for this class level and session."}</p>
+          {settingForRegistrationClass?.registration_ready ? <p className="rounded-lg bg-emerald-50 text-emerald-800 p-3 text-sm">Individual subject registration is active for this class/session.</p> : <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-slate-500">{savedBelowMinimum.length ? `${savedBelowMinimum.length} student(s) still need at least 9 saved subjects.` : "All students meet the 9-subject minimum."}</p><button className="btn btn-primary" onClick={() => void activateClassRegistration()} disabled={!isAdmin || activationSaving || savedBelowMinimum.length > 0 || !averagePolicyForClass || !allStudentsInRegistrationClass.length}>{activationSaving ? "Activating..." : "Activate individual registration"}</button></div>}
+        </div>}
+        <p className="text-xs text-slate-500">Draft selections are held in this page only until confirmation. Confirmed records are stored per student and academic session. Classes below the school's departmentalisation starting level remain on the legacy workflow.</p>
       </div>
 
       <div className="card p-5 md:p-6">

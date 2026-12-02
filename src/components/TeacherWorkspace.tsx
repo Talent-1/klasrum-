@@ -57,7 +57,7 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       if (!classIds.length) { setClasses([]); setSelectedClassId(""); return; }
 
       const subjectIds = [...new Set(assignments.map((item) => item.subject_id).filter((id): id is string => Boolean(id)))];
-      const [classResult, subjectResult, studentResult, sessionResult] = await Promise.all([
+      const [classResult, subjectResult, studentResult, sessionResult, schoolResult] = await Promise.all([
         supabase.from("classes").select("id,name,arm,level_order").eq("school_id", schoolId).in("id", classIds),
         subjectIds.length
           ? supabase.from("subjects").select("id,name,short_code").eq("school_id", schoolId).in("id", subjectIds).eq("is_active", true)
@@ -65,12 +65,15 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
         supabase.from("students").select("id,class_id,admission_number,full_name,gender,is_active")
           .eq("school_id", schoolId).in("class_id", classIds).eq("is_active", true).order("full_name", { ascending: true }),
         supabase.from("academic_sessions").select("id").eq("school_id", schoolId).eq("is_current", true).maybeSingle(),
+        supabase.from("schools").select("departmentalisation_start_level").eq("id", schoolId).single(),
       ]);
       if (classResult.error) throw classResult.error;
       if (subjectResult.error) throw subjectResult.error;
       if (studentResult.error) throw studentResult.error;
       if (sessionResult.error) throw sessionResult.error;
+      if (schoolResult.error) throw schoolResult.error;
 
+      const departmentalisationStartLevel = schoolResult.data?.departmentalisation_start_level == null ? null : Number(schoolResult.data.departmentalisation_start_level);
       const classRows = (classResult.data || []) as ClassRow[];
       const subjectRows = (subjectResult.data || []) as SubjectRow[];
       const studentRows = (studentResult.data || []) as StudentRow[];
@@ -94,7 +97,10 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       const nextClasses = classRows.map((classInfo) => {
         const ownAssignments = assignments.filter((item) => item.class_id === classInfo.id);
         const ids = ownAssignments.map((item) => item.subject_id).filter((id): id is string => Boolean(id));
-        const registrationReady = registrationSettings.some((setting) => setting.class_id === classInfo.id && setting.registration_ready);
+        const registrationReady = registrationSettings.some((setting) => setting.class_id === classInfo.id && setting.registration_ready)
+          && departmentalisationStartLevel !== null
+          && classInfo.level_order !== null
+          && classInfo.level_order >= departmentalisationStartLevel;
         const classStudentIds = new Set(studentRows.filter((student) => student.class_id === classInfo.id).map((student) => student.id));
         const registeredStudentIdsBySubject: Record<string, string[]> = {};
         registrationRows.forEach((row) => {
@@ -323,9 +329,9 @@ export default function TeacherWorkspace({ schoolId, teacherId }: Props) {
       {loading ? <div className="py-10 text-center text-sm text-slate-400">Loading your assignments...</div> : filtered.length === 0 ?
         <div className="py-10 text-center border border-dashed border-slate-200 rounded-2xl"><ClipboardList className="mx-auto text-slate-300" size={30}/><h4 className="font-bold mt-3">{classes.length ? "No matching assignments" : "No teaching assignments yet"}</h4><p className="text-sm text-slate-500 mt-1">{classes.length ? "Try another search." : "Ask your school administrator to assign your classes and subjects in Klasrum."}</p></div> :
         <div className="grid xl:grid-cols-2 gap-4">{filtered.map((item) => <article key={item.classInfo.id} className="rounded-2xl border border-slate-200 p-4">
-          <div className="flex items-start justify-between gap-3"><div><h4 className="font-bold text-base">{classLabel(item.classInfo)}</h4><p className="text-xs text-slate-400 mt-1">{item.students.length} active student(s)</p></div>{item.isFormTeacher && <span className="pill bg-violet-50 text-violet-700">Form teacher</span>}</div>
+          <div className="flex items-start justify-between gap-3"><div><h4 className="font-bold text-base">{classLabel(item.classInfo)}</h4><p className="text-xs text-slate-400 mt-1">{item.students.filter(student => !item.registrationReady || item.subjects.some(subject => (item.registeredStudentIdsBySubject[subject.id] || []).includes(student.id))).length} eligible student(s)</p></div>{item.isFormTeacher && <span className="pill bg-violet-50 text-violet-700">Form teacher</span>}</div>
           <div className="mt-4"><p className="text-xs font-semibold text-slate-500 mb-2">Assigned subjects</p>{item.subjects.length ? <div className="flex flex-wrap gap-2">{item.subjects.map((subject) => <button key={subject.id} type="button" onClick={() => { setSelectedClassId(item.classInfo.id); setSelectedSubjectId(subject.id); document.getElementById("teacher-score-entry")?.scrollIntoView({ behavior: "smooth", block: "start" }); }} className={`pill border ${selectedClassId === item.classInfo.id && selectedSubjectId === subject.id ? "bg-blue-100 text-blue-800 border-blue-200" : "bg-blue-50 text-blue-700 border-transparent"}`}>{subject.name}{subject.short_code ? ` · ${subject.short_code}` : ""}</button>)}</div> : <p className="text-sm text-slate-400">No subject assignments for this class.</p>}</div>
-          <div className="mt-4 border-t border-slate-100 pt-3"><p className="text-xs font-semibold text-slate-500 mb-2">Students in this class</p>{item.students.length ? <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">{item.students.map((student) => <div key={student.id} className="py-2 flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-medium truncate">{student.full_name}</p><p className="text-xs text-slate-400">{student.admission_number}</p></div><span className="text-xs text-slate-400">{student.gender || "—"}</span></div>)}</div> : <p className="text-sm text-slate-400">No active students are registered in this class.</p>}</div>
+          <div className="mt-4 border-t border-slate-100 pt-3"><p className="text-xs font-semibold text-slate-500 mb-2">Students eligible for my assigned subjects</p>{item.students.filter(student => !item.registrationReady || item.subjects.some(subject => (item.registeredStudentIdsBySubject[subject.id] || []).includes(student.id))).length ? <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">{item.students.filter(student => !item.registrationReady || item.subjects.some(subject => (item.registeredStudentIdsBySubject[subject.id] || []).includes(student.id))).map((student) => <div key={student.id} className="py-2 flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-medium truncate">{student.full_name}</p><p className="text-xs text-slate-400">{student.admission_number}</p></div><span className="text-xs text-slate-400">{student.gender || "—"}</span></div>)}</div> : <p className="text-sm text-slate-400">No students are registered for your assigned subject(s) in this class.</p>}</div>
         </article>)}</div>}
     </div>
 
