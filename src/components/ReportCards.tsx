@@ -255,14 +255,92 @@ export default function ReportCards({ schoolId, adminId, schoolName, logoUrl, pr
           min-height: 297mm !important;
           max-width: none !important;
           margin: 0 !important;
-          padding: 12mm !important;
+          padding: 7mm !important;
           border: 0 !important;
           border-radius: 0 !important;
           box-shadow: none !important;
+          font-size: 9pt !important;
+          line-height: 1.2 !important;
           break-inside: avoid !important;
           page-break-inside: avoid !important;
           break-after: page !important;
           page-break-after: always !important;
+        }
+        /* Compact print-only layout: preserve every field while keeping the
+           signature and school-stamp area with the student's report. */
+        #klasrum-report-print .report-page > header {
+          padding-bottom: 2mm !important;
+        }
+        #klasrum-report-print .report-page > header img,
+        #klasrum-report-print .report-page > header > div > div:first-child {
+          width: 13mm !important;
+          height: 13mm !important;
+          flex: 0 0 13mm !important;
+        }
+        #klasrum-report-print .report-page > header h1 {
+          font-size: 15pt !important;
+          line-height: 1.1 !important;
+        }
+        #klasrum-report-print .report-page > header p {
+          margin-top: 1mm !important;
+          line-height: 1.15 !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(1) {
+          padding-top: 2mm !important;
+          padding-bottom: 2mm !important;
+          column-gap: 3mm !important;
+          row-gap: 1mm !important;
+          line-height: 1.15 !important;
+        }
+        #klasrum-report-print .report-page > h3 {
+          margin-top: 2mm !important;
+          margin-bottom: 1mm !important;
+        }
+        #klasrum-report-print .report-page table {
+          font-size: 8.5pt !important;
+          line-height: 1.1 !important;
+        }
+        #klasrum-report-print .report-page table th,
+        #klasrum-report-print .report-page table td {
+          padding: 1mm 1.3mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(2) {
+          margin-top: 2mm !important;
+          gap: 1.5mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(2) > div {
+          padding: 1.5mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(2) .text-lg {
+          font-size: 12pt !important;
+          line-height: 1.1 !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(3),
+        #klasrum-report-print .report-page > div:nth-of-type(4) {
+          margin-top: 2mm !important;
+          gap: 2mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(3) > div,
+        #klasrum-report-print .report-page > div:nth-of-type(4) > div {
+          padding: 2mm !important;
+          min-height: 0 !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(3) > div > div,
+        #klasrum-report-print .report-page > div:nth-of-type(4) > div > p {
+          margin-top: 1mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(4) > div > p:last-child {
+          margin-top: 2mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(5) {
+          margin-top: 4mm !important;
+          gap: 8mm !important;
+        }
+        #klasrum-report-print .report-page > div:nth-of-type(5) > div {
+          padding-top: 1.5mm !important;
+        }
+        #klasrum-report-print .report-page > p {
+          margin-top: 2mm !important;
         }
         #klasrum-report-print .report-page:last-child {
           break-after: auto !important;
